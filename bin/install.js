@@ -384,7 +384,9 @@ async function main() {
   console.log(`Managed environment: ${env.venvDir}`);
 
   // Install Python package
-  installPackage(env.python);
+  if (!installPackage(env.python)) {
+    throw new Error("Python package installation failed; Claude Code registration was not changed.");
+  }
 
   // Register with Claude Code
   registerWithClaudeCode(env, scope);
