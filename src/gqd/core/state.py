@@ -143,24 +143,28 @@ class StateEngine:
         """Atomic dual-write: state.json + STATE.md."""
         self._acquire_lock()
         try:
-            self._write_intent()
-
-            state.updated_at = datetime.now(timezone.utc).isoformat()
-
-            # Write state.json (authoritative)
-            self.layout.gqd_dir.mkdir(parents=True, exist_ok=True)
-            json_data = state.model_dump(mode="json")
-            self.layout.state_json.write_text(
-                json.dumps(json_data, indent=2, default=str)
-            )
-
-            # Write STATE.md (human-readable)
-            md_content = self._render_state_md(state)
-            self.layout.state_md.write_text(md_content)
-
-            self._clear_intent()
+            self._save_locked(state)
         finally:
             self._release_lock()
+
+    def _save_locked(self, state: ProjectState) -> None:
+        """Write state while the caller holds the state lock."""
+        self._write_intent()
+
+        state.updated_at = datetime.now(timezone.utc).isoformat()
+
+        # Write state.json (authoritative)
+        self.layout.gqd_dir.mkdir(parents=True, exist_ok=True)
+        json_data = state.model_dump(mode="json")
+        self.layout.state_json.write_text(
+            json.dumps(json_data, indent=2, default=str)
+        )
+
+        # Write STATE.md (human-readable)
+        md_content = self._render_state_md(state)
+        self.layout.state_md.write_text(md_content)
+
+        self._clear_intent()
 
     def _render_state_md(self, state: ProjectState) -> str:
         """Render human-readable STATE.md from state object."""
@@ -269,15 +273,27 @@ class StateEngine:
         rationale: str = "",
     ) -> None:
         """Lock a convention field."""
-        state = self.load()
-        state.conventions[field] = ConventionLock(
-            field=field,
-            value=value,
-            locked_by=locked_by,
-            locked_at=datetime.now(timezone.utc).isoformat(),
-            rationale=rationale,
-        )
-        self.save(state)
+        self._acquire_lock()
+        try:
+            state = self.load()
+            previous = state.conventions.get(field)
+            if previous is not None:
+                if previous.value != value:
+                    raise ValueError(
+                        f"Convention {field!r} is already locked to {previous.value!r}"
+                    )
+                # Idempotent retries must preserve the original lock provenance.
+                return
+            state.conventions[field] = ConventionLock(
+                field=field,
+                value=value,
+                locked_by=locked_by,
+                locked_at=datetime.now(timezone.utc).isoformat(),
+                rationale=rationale,
+            )
+            self._save_locked(state)
+        finally:
+            self._release_lock()
 
     def get_convention(self, field: str) -> str | None:
         """Get a locked convention value."""

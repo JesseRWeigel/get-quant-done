@@ -31,6 +31,39 @@ class InstalledSmoke(unittest.TestCase):
             self.assertNotEqual(0, second.returncode)
             self.assertEqual(old, state.read_bytes())
 
+    def test_convention_lock_cannot_silently_drift(self):
+        async def probe():
+            with tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp)
+                cli = Path(sys.executable).parent / "gqd"
+                subprocess.run([cli, "init", project], check=True, capture_output=True)
+                params = StdioServerParameters(command=sys.executable,
+                    args=["-m", "gqd.mcp.conventions_server"], cwd=tmp)
+                async with stdio_client(params) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+
+                        async def lock(value, locked_by):
+                            result = await client.call_tool("gqd_conventions_lock", {
+                                "field": "day_count_convention", "value": value,
+                                "locked_by": locked_by,
+                            })
+                            return json.loads(result.content[0].text)
+
+                        self.assertEqual("ok", (await lock("ACT/360", "initial"))["status"])
+                        json_path = project / ".gqd/state.json"
+                        md_path = project / ".gqd/STATE.md"
+                        original = json_path.read_bytes(), md_path.read_bytes()
+                        conflict = await lock("ACT/365", "later")
+                        self.assertIn("error", conflict)
+                        self.assertEqual(original, (json_path.read_bytes(), md_path.read_bytes()))
+                        self.assertEqual("ok", (await lock("ACT/360", "later"))["status"])
+                        self.assertEqual(original, (json_path.read_bytes(), md_path.read_bytes()))
+                        result = await client.call_tool("gqd_conventions_get",
+                            {"field": "day_count_convention"})
+                        self.assertEqual("ACT/360", json.loads(result.content[0].text)["value"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
     def test_all_six_mcp_servers(self):
         async def probe():
             with tempfile.TemporaryDirectory() as tmp:
