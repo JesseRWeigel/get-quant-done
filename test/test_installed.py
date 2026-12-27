@@ -64,6 +64,53 @@ class InstalledSmoke(unittest.TestCase):
                         self.assertEqual("ACT/360", json.loads(result.content[0].text)["value"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
 
+    def test_advance_phase_requires_current_unfinished_phase(self):
+        async def probe():
+            with tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp)
+                cli = Path(sys.executable).parent / "gqd"
+                subprocess.run([cli, "init", project], check=True, capture_output=True)
+                json_path = project / ".gqd/state.json"
+                md_path = project / ".gqd/STATE.md"
+                state = json.loads(json_path.read_text())
+                state["current_phase"] = "1"
+                state["phases"] = {
+                    pid: {"id": pid, "title": f"Phase {pid}",
+                          "status": "active" if pid == "1" else "pending"}
+                    for pid in ("1", "2", "3")
+                }
+                json_path.write_text(json.dumps(state))
+                params = StdioServerParameters(command=sys.executable,
+                    args=["-m", "gqd.mcp.state_server"], cwd=tmp)
+                async with stdio_client(params) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+
+                        async def advance(pid):
+                            result = await client.call_tool("gqd_state_advance_phase",
+                                {"phase_id": pid})
+                            return json.loads(result.content[0].text)
+
+                        async def reject(pid):
+                            before = json_path.read_bytes(), md_path.read_bytes()
+                            self.assertIn("error", await advance(pid))
+                            self.assertEqual(before, (json_path.read_bytes(), md_path.read_bytes()))
+
+                        await reject("missing")
+                        await reject("2")
+                        for current, next_phase in (("1", "2"), ("2", "3"), ("3", "")):
+                            response = await advance(current)
+                            self.assertEqual({"status": "ok", "current_phase": next_phase}, response)
+                            updated = json.loads(json_path.read_text())
+                            self.assertEqual(next_phase, updated["current_phase"])
+                            self.assertEqual("completed", updated["phases"][current]["status"])
+                            self.assertTrue(updated["phases"][current]["completed_at"])
+                            if next_phase:
+                                self.assertEqual("active", updated["phases"][next_phase]["status"])
+                                self.assertTrue(updated["phases"][next_phase]["started_at"])
+                            await reject(current)
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
     def test_all_six_mcp_servers(self):
         async def probe():
             with tempfile.TemporaryDirectory() as tmp:
