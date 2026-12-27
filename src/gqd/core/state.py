@@ -323,24 +323,33 @@ class StateEngine:
 
     def advance_phase(self, phase_id: str) -> None:
         """Mark current phase complete and set next."""
-        state = self.load()
-        if phase_id in state.phases:
-            state.phases[phase_id].status = "completed"
-            state.phases[phase_id].completed_at = (
-                datetime.now(timezone.utc).isoformat()
-            )
+        self._acquire_lock()
+        try:
+            state = self.load()
+            current = state.phases.get(phase_id)
+            if current is None:
+                raise ValueError(f"Unknown phase {phase_id!r}")
+            if state.current_phase != phase_id:
+                raise ValueError(f"Phase {phase_id!r} is not the current phase")
+            if current.status not in ("active", "pending"):
+                raise ValueError(f"Phase {phase_id!r} cannot be advanced from {current.status!r}")
 
-        # Find next pending phase
-        for pid, phase in state.phases.items():
-            if phase.status == "pending":
-                state.current_phase = pid
-                phase.status = "active"
-                phase.started_at = datetime.now(timezone.utc).isoformat()
-                break
-        else:
-            state.current_phase = ""
+            current.status = "completed"
+            current.completed_at = datetime.now(timezone.utc).isoformat()
 
-        self.save(state)
+            # Find next pending phase
+            for pid, phase in state.phases.items():
+                if phase.status == "pending":
+                    state.current_phase = pid
+                    phase.status = "active"
+                    phase.started_at = datetime.now(timezone.utc).isoformat()
+                    break
+            else:
+                state.current_phase = ""
+
+            self._save_locked(state)
+        finally:
+            self._release_lock()
 
     def set_result(self, key: str, value: Any) -> None:
         """Store an intermediate result for cross-phase access."""
