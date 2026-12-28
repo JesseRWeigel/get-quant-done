@@ -188,6 +188,93 @@ class InstalledSmoke(unittest.TestCase):
                         self.assertEqual("2", state["current_phase"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
 
+    def test_mcp_interrupted_json_write_preserves_previous_state(self):
+        # RLIMIT_FSIZE makes the OS reject a real partial write, rather than
+        # mocking away the persistence code we intend to exercise.
+        async def probe():
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = Path(sys.executable).parent / "gqd"
+                subprocess.run([cli, "init", tmp], check=True, capture_output=True)
+                json_path = Path(tmp) / ".gqd/state.json"
+                md_path = Path(tmp) / ".gqd/STATE.md"
+                original = json_path.read_bytes(), md_path.read_bytes()
+                self.assertLess(len(original[0]), 4096)
+                params = StdioServerParameters(command=sys.executable,
+                    args=["-c", "import resource, signal, asyncio; "
+                        "from gqd.mcp.state_server import main; "
+                        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
+                        "resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096)); "
+                        "asyncio.run(main())"], cwd=tmp)
+                async with stdio_client(params) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+                        rejected = await client.call_tool("gqd_state_set_result",
+                            {"key": "large", "value": json.dumps("x" * 16384)})
+                        self.assertIn("error", json.loads(rejected.content[0].text))
+                        self.assertEqual(original, (json_path.read_bytes(), md_path.read_bytes()))
+                        result = await client.call_tool("gqd_state_load", {})
+                        self.assertEqual({}, json.loads(result.content[0].text)["results"])
+                        self.assertEqual(original, (json_path.read_bytes(), md_path.read_bytes()))
+                        succeeded = await client.call_tool("gqd_state_set_result",
+                            {"key": "small", "value": "42"})
+                        self.assertEqual("ok", json.loads(succeeded.content[0].text)["status"])
+                        self.assertEqual({"small": 42}, json.loads(json_path.read_text())["results"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
+    def test_recovery_finishes_interrupted_markdown_publish(self):
+        import os
+        from unittest.mock import patch
+        from gqd.core.constants import ProjectLayout
+        from gqd.core.state import StateEngine, ProjectState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = ProjectLayout(root=Path(tmp))
+            engine = StateEngine(layout)
+            engine.save(ProjectState(project_name="Fixture"))
+            original_md = layout.state_md.read_bytes()
+            real_replace = os.replace
+
+            def interrupt_md(source, destination):
+                if destination == layout.state_md:
+                    raise OSError("synthetic interruption before Markdown publish")
+                real_replace(source, destination)
+
+            with patch("gqd.core.state.os.replace", side_effect=interrupt_md):
+                with self.assertRaises(OSError):
+                    engine.set_phase("2")
+            self.assertEqual("2", engine.load().current_phase)
+            self.assertEqual(original_md, layout.state_md.read_bytes())
+            self.assertTrue(layout.state_write_intent.exists())
+            self.assertTrue(engine.recover_if_needed())
+            self.assertIn("**Phase**: 2", layout.state_md.read_text())
+            self.assertFalse(layout.state_write_intent.exists())
+            self.assertFalse(engine.recover_if_needed())
+
+    def test_recovery_reads_under_state_lock(self):
+        from gqd.core.constants import ProjectLayout
+        from gqd.core.state import StateEngine, ProjectState
+
+        class LockRequiredRecovery(StateEngine):
+            def load(self):
+                with (self.layout.gqd_dir / ".state.lock").open("r") as other:
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        fcntl.flock(other, fcntl.LOCK_UN)
+                        raise AssertionError("recovery read state without writer lock")
+                return super().load()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = ProjectLayout(root=Path(tmp))
+            StateEngine(layout).save(ProjectState(project_name="Fixture"))
+            layout.state_write_intent.write_text("{}")
+            layout.state_md.write_text("stale")
+            self.assertTrue(LockRequiredRecovery(layout).recover_if_needed())
+            self.assertIn("Fixture", layout.state_md.read_text())
+            self.assertFalse(layout.state_write_intent.exists())
+
     def test_all_six_mcp_servers(self):
         async def probe():
             with tempfile.TemporaryDirectory() as tmp:
