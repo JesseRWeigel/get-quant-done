@@ -1,5 +1,7 @@
 """Smoke checks to run using a clean, wheel-installed Python environment."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 from pathlib import Path
 import subprocess
@@ -109,6 +111,81 @@ class InstalledSmoke(unittest.TestCase):
                                 self.assertEqual("active", updated["phases"][next_phase]["status"])
                                 self.assertTrue(updated["phases"][next_phase]["started_at"])
                             await reject(current)
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
+    def test_state_mutations_read_under_lock(self):
+        from gqd.core.constants import ProjectLayout
+        from gqd.core.state import StateEngine, ProjectState
+
+        class LockRequiredEngine(StateEngine):
+            def load(self):
+                # A second descriptor cannot obtain LOCK_EX until the
+                # mutation has finished; this detects a stale unlocked read.
+                with (self.layout.gqd_dir / ".state.lock").open("r") as other:
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        fcntl.flock(other, fcntl.LOCK_UN)
+                        raise AssertionError("mutation loaded state before acquiring lock")
+                return super().load()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = ProjectLayout(root=Path(tmp))
+            StateEngine(layout).save(ProjectState(project_name="Fixture"))
+            engine = LockRequiredEngine(layout)
+            engine.set_result("a", 1)
+            engine.add_decision("1", "Synthetic choice", "Synthetic rationale")
+            engine.set_phase("2")
+            engine.sync()
+            state = StateEngine(layout).load()
+            self.assertEqual({"a": 1}, state.results)
+            self.assertEqual("Synthetic choice", state.decisions[0].decision)
+            self.assertEqual("2", state.current_phase)
+
+    def test_parallel_result_and_decision_writes_are_preserved(self):
+        from gqd.core.constants import ProjectLayout
+        from gqd.core.state import StateEngine, ProjectState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = ProjectLayout(root=Path(tmp))
+            StateEngine(layout).save(ProjectState(project_name="Fixture"))
+
+            def write(index):
+                engine = StateEngine(layout)
+                engine.set_result(str(index), index)
+                engine.add_decision("1", str(index), "Synthetic rationale")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(write, range(12)))
+            final = StateEngine(layout).load()
+            self.assertEqual({str(i): i for i in range(12)}, final.results)
+            self.assertEqual(sorted(str(i) for i in range(12)),
+                             sorted(d.decision for d in final.decisions))
+
+    def test_mcp_mutations_preserve_existing_state(self):
+        async def probe():
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = Path(sys.executable).parent / "gqd"
+                subprocess.run([cli, "init", tmp], check=True, capture_output=True)
+                params = StdioServerParameters(command=sys.executable,
+                    args=["-m", "gqd.mcp.state_server"], cwd=tmp)
+                async with stdio_client(params) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+                        for name, arguments in (
+                            ("gqd_state_set_result", {"key": "fixture", "value": "42"}),
+                            ("gqd_state_add_decision", {"phase": "1", "decision": "A", "rationale": "B"}),
+                            ("gqd_state_set_phase", {"phase_id": "2"}),
+                        ):
+                            result = await client.call_tool(name, arguments)
+                            self.assertEqual("ok", json.loads(result.content[0].text)["status"])
+                        result = await client.call_tool("gqd_state_load", {})
+                        state = json.loads(result.content[0].text)
+                        self.assertEqual({"fixture": 42}, state["results"])
+                        self.assertEqual("A", state["decisions"][0]["decision"])
+                        self.assertEqual("2", state["current_phase"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
 
     def test_all_six_mcp_servers(self):

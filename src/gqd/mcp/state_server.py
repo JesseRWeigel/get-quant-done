@@ -124,10 +124,8 @@ async def call_tool(name: str, arguments: dict):
 
         elif name == "gqd_state_set_phase":
             engine = _engine(arguments.get("project_dir"))
-            state = engine.load()
-            state.current_phase = arguments["phase_id"]
-            engine.save(state)
-            return [TextContent(type="text", text=json.dumps({"status": "ok", "current_phase": state.current_phase}))]
+            engine.set_phase(arguments["phase_id"])
+            return [TextContent(type="text", text=json.dumps({"status": "ok", "current_phase": arguments["phase_id"]}))]
 
         elif name == "gqd_state_advance_phase":
             engine = _engine(arguments.get("project_dir"))

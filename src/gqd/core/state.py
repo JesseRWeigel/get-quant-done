@@ -259,9 +259,13 @@ class StateEngine:
 
     def sync(self) -> ProjectState:
         """Reconcile state.json and STATE.md — json is authoritative."""
-        state = self.load()
-        self.save(state)
-        return state
+        self._acquire_lock()
+        try:
+            state = self.load()
+            self._save_locked(state)
+            return state
+        finally:
+            self._release_lock()
 
     # -- Convenience Methods --------------------------------------------------
 
@@ -309,17 +313,31 @@ class StateEngine:
         agent: str = "",
     ) -> None:
         """Record a decision."""
-        state = self.load()
-        state.decisions.append(
-            DecisionLogEntry(
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                phase=phase,
-                decision=decision,
-                rationale=rationale,
-                agent=agent,
+        self._acquire_lock()
+        try:
+            state = self.load()
+            state.decisions.append(
+                DecisionLogEntry(
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    phase=phase,
+                    decision=decision,
+                    rationale=rationale,
+                    agent=agent,
+                )
             )
-        )
-        self.save(state)
+            self._save_locked(state)
+        finally:
+            self._release_lock()
+
+    def set_phase(self, phase_id: str) -> None:
+        """Update the current phase pointer without discarding other writes."""
+        self._acquire_lock()
+        try:
+            state = self.load()
+            state.current_phase = phase_id
+            self._save_locked(state)
+        finally:
+            self._release_lock()
 
     def advance_phase(self, phase_id: str) -> None:
         """Mark current phase complete and set next."""
@@ -353,9 +371,13 @@ class StateEngine:
 
     def set_result(self, key: str, value: Any) -> None:
         """Store an intermediate result for cross-phase access."""
-        state = self.load()
-        state.results[key] = value
-        self.save(state)
+        self._acquire_lock()
+        try:
+            state = self.load()
+            state.results[key] = value
+            self._save_locked(state)
+        finally:
+            self._release_lock()
 
     def get_result(self, key: str) -> Any | None:
         """Retrieve an intermediate result."""
