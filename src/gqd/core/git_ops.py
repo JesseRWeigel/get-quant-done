@@ -5,6 +5,7 @@ Adapted from GPD's git_ops.py for quantitative finance research.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -63,13 +64,28 @@ def check_no_scratch_files(layout: ProjectLayout, files: list[str]) -> list[str]
     return violations
 
 
+def _staged_text(layout: ProjectLayout, filename: str) -> str:
+    """Read the exact staged blob, never a possibly edited worktree file."""
+    result = subprocess.run(
+        ["git", "cat-file", "blob", f":{filename}"],
+        capture_output=True,
+        cwd=layout.root,
+    )
+    if result.returncode != 0:
+        raise GitError(f"Unable to inspect staged content of {filename!r}")
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GitError(f"Staged text is not UTF-8: {filename!r}") from exc
+
+
 def check_no_nan_inf(layout: ProjectLayout, files: list[str]) -> list[str]:
     """Check for NaN/Inf in JSON and data files."""
     violations = []
     for f in files:
         path = layout.root / f
-        if path.suffix in (".json", ".csv", ".tsv") and path.exists():
-            content = path.read_text()
+        if path.suffix in (".json", ".csv", ".tsv"):
+            content = _staged_text(layout, f)
             if re.search(r'\bNaN\b|\bInfinity\b|\b-Infinity\b', content):
                 violations.append(f"NaN/Inf detected in {f}")
     return violations
@@ -80,8 +96,8 @@ def check_frontmatter_yaml(layout: ProjectLayout, files: list[str]) -> list[str]
     violations = []
     for f in files:
         path = layout.root / f
-        if path.suffix == ".md" and path.exists():
-            content = path.read_text()
+        if path.suffix == ".md":
+            content = _staged_text(layout, f)
             if content.startswith("---\n"):
                 end = content.find("\n---\n", 4)
                 if end == -1:
@@ -99,8 +115,9 @@ def check_no_api_keys(layout: ProjectLayout, files: list[str]) -> list[str]:
     ]
     for f in files:
         path = layout.root / f
-        if path.suffix in (".py", ".json", ".yaml", ".yml", ".env", ".toml") and path.exists():
-            content = path.read_text()
+        if (path.suffix in (".py", ".json", ".yaml", ".yml", ".env", ".toml")
+                or path.name == ".env" or path.name.startswith(".env.")):
+            content = _staged_text(layout, f)
             for pattern in key_patterns:
                 if re.search(pattern, content, re.IGNORECASE):
                     violations.append(f"Potential API key/secret in {f}")
@@ -120,10 +137,15 @@ def run_pre_commit_checks(layout: ProjectLayout, files: list[str]) -> list[str]:
 
 # -- Commit Operations --------------------------------------------------------
 
-def get_staged_files(cwd: Path) -> list[str]:
-    """Get list of staged files."""
-    output = _run_git(["diff", "--cached", "--name-only"], cwd=cwd)
-    return [f for f in output.splitlines() if f]
+def get_staged_files(cwd: Path, *, include_deleted: bool = True) -> list[str]:
+    """Get literal paths from the index, without Git's filename quoting."""
+    args = ["git", "diff", "--cached", "--name-only", "--no-renames", "-z"]
+    if not include_deleted:
+        args.append("--diff-filter=d")
+    result = subprocess.run(args, cwd=cwd, capture_output=True)
+    if result.returncode != 0:
+        raise GitError("Unable to list staged paths")
+    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
 def commit(
@@ -141,7 +163,7 @@ def commit(
     # Stage files if specified
     if files:
         for f in files:
-            _run_git(["add", f], cwd=cwd)
+            _run_git(["add", "--", f], cwd=cwd)
 
     # Get staged files
     staged = get_staged_files(cwd)
@@ -150,7 +172,7 @@ def commit(
 
     # Run pre-commit checks
     if not skip_checks:
-        violations = run_pre_commit_checks(layout, staged)
+        violations = run_pre_commit_checks(layout, get_staged_files(cwd, include_deleted=False))
         if violations:
             raise GitError(
                 "Pre-commit checks failed:\n"
