@@ -407,6 +407,9 @@ class StateEngine:
 
     def set_result(self, key: str, value: Any) -> None:
         """Store an intermediate result for cross-phase access."""
+        # Pydantic's JSON serializer turns nonfinite floats into null.
+        # Reject them before loading or mutating the authoritative state.
+        json.dumps(value, allow_nan=False, default=str)
         self._acquire_lock()
         try:
             state = self.load()
