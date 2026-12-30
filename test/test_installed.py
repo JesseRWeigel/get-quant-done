@@ -188,6 +188,41 @@ class InstalledSmoke(unittest.TestCase):
                         self.assertEqual("2", state["current_phase"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
 
+    def test_mcp_rejects_nonfinite_results_without_mutating_state(self):
+        async def probe():
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = Path(sys.executable).parent / "gqd"
+                subprocess.run([cli, "init", tmp], check=True, capture_output=True)
+                state_path = Path(tmp) / ".gqd/state.json"
+                md_path = Path(tmp) / ".gqd/STATE.md"
+                intent_path = Path(tmp) / ".gqd/.state-write-intent"
+                params = StdioServerParameters(command=sys.executable,
+                    args=["-m", "gqd.mcp.state_server"], cwd=tmp)
+                async with stdio_client(params) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+
+                        async def set_result(value):
+                            result = await client.call_tool("gqd_state_set_result",
+                                {"key": "estimate", "value": value})
+                            return json.loads(result.content[0].text)
+
+                        original_value = {"values": [1.25, -2e200, None, "NaN"]}
+                        self.assertEqual("ok", (await set_result(json.dumps(original_value)))["status"])
+                        before = state_path.read_bytes(), md_path.read_bytes()
+                        for value in ("NaN", "Infinity", "-Infinity", "1e999",
+                                      '{"values": [1, {"tail": -1e999}]}'):
+                            with self.subTest(value=value):
+                                self.assertIn("error", await set_result(value))
+                                self.assertEqual(before, (state_path.read_bytes(), md_path.read_bytes()))
+                                self.assertFalse(intent_path.exists())
+                        result = await client.call_tool("gqd_state_get_result", {"key": "estimate"})
+                        self.assertEqual(original_value, json.loads(result.content[0].text)["value"])
+                        self.assertEqual("ok", (await set_result("not JSON"))["status"])
+                        result = await client.call_tool("gqd_state_get_result", {"key": "estimate"})
+                        self.assertEqual("not JSON", json.loads(result.content[0].text)["value"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
     def test_mcp_interrupted_json_write_preserves_previous_state(self):
         # RLIMIT_FSIZE makes the OS reject a real partial write, rather than
         # mocking away the persistence code we intend to exercise.
