@@ -123,13 +123,15 @@ async def call_tool(name: str, arguments: dict):
             layout = _layout(arguments.get("project_dir"))
             phases = parse_roadmap(layout.roadmap_md)
             target = None
+            earlier_plan_ids: set[str] = set()
             for p in phases:
                 if p.id == arguments["phase_id"]:
                     target = p
                     break
+                earlier_plan_ids.update(plan.id for plan in p.plans)
             if not target:
                 return [TextContent(type="text", text=json.dumps({"error": f"Phase {arguments['phase_id']} not found"}))]
-            waves = compute_waves(target.plans)
+            waves = compute_waves(target.plans, earlier_plan_ids=earlier_plan_ids)
             result = [
                 {"wave": w.number, "plans": [{"id": p.id, "title": p.title} for p in w.plans]}
                 for w in waves
