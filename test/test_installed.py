@@ -310,6 +310,42 @@ class InstalledSmoke(unittest.TestCase):
             self.assertIn("Fixture", layout.state_md.read_text())
             self.assertFalse(layout.state_write_intent.exists())
 
+    def test_wave_planner_rejects_incomplete_dependency_graphs(self):
+        async def probe():
+            with tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp)
+                cli = Path(sys.executable).parent / "gqd"
+                subprocess.run([cli, "init", project], check=True, capture_output=True)
+                roadmap = project / ".gqd/ROADMAP.md"
+                params = StdioServerParameters(command=sys.executable,
+                    args=["-m", "gqd.mcp.protocols_server"], cwd=tmp)
+                async with stdio_client(params) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+
+                        async def waves(plans):
+                            roadmap.write_text("## Phase 1: Earlier\n- Plan 01-01: Prior\n"
+                                "## Phase 2: Current\n" + plans +
+                                "\n## Phase 3: Later\n- Plan 03-01: Future\n")
+                            result = await client.call_tool("gqd_waves_compute", {"phase_id": "2"})
+                            return json.loads(result.content[0].text)
+
+                        for plans, expected in (
+                            ("- Plan A: Free\n- Plan B: Wait\n  - depends: C\n- Plan C: Wait\n  - depends: B", "cycle"),
+                            ("- Plan A: Wait\n  - depends: Missing", "Missing"),
+                            ("- Plan A: First\n- Plan A: Second", "duplicate"),
+                            ("- Plan A: Wait\n  - depends: 03-01", "03-01"),
+                        ):
+                            with self.subTest(plans=plans):
+                                response = await waves(plans)
+                                self.assertIsInstance(response, dict)
+                                self.assertIn(expected.lower(), response["error"].lower())
+                        response = await waves("- Plan B: Wait\n  - depends: A\n- Plan A: Start\n"
+                            "  - depends: 01-01\n- Plan C: Also start")
+                        self.assertEqual([["A", "C"], ["B"]],
+                            [[p["id"] for p in wave["plans"]] for wave in response])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
     def test_all_six_mcp_servers(self):
         async def probe():
             with tempfile.TemporaryDirectory() as tmp:

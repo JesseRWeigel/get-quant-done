@@ -125,16 +125,25 @@ def parse_roadmap(roadmap_path: Path) -> list[Phase]:
     return phases
 
 
-def compute_waves(plans: list[Plan]) -> list[Wave]:
+def compute_waves(plans: list[Plan], *, earlier_plan_ids: set[str] | None = None) -> list[Wave]:
     """Group plans into dependency-ordered waves.
 
     Plans with no unmet dependencies go into wave 1.
     Plans depending only on wave-1 plans go into wave 2, etc.
+    Only known earlier-phase plans may be external dependencies. Invalid
+    graphs raise ValueError instead of returning a partial schedule.
     """
     if not plans:
         return []
 
     plan_ids = {p.id for p in plans}
+    earlier_plan_ids = earlier_plan_ids or set()
+    if len(plan_ids) != len(plans) or plan_ids & earlier_plan_ids:
+        raise ValueError("Duplicate plan IDs in phase or earlier phases")
+    for plan in plans:
+        missing = set(plan.depends_on) - plan_ids - earlier_plan_ids
+        if missing:
+            raise ValueError(f"Plan {plan.id} has unknown or later dependencies: {', '.join(sorted(missing))}")
     assigned: dict[str, int] = {}
     waves: dict[int, list[Plan]] = {}
 
@@ -159,6 +168,10 @@ def compute_waves(plans: list[Plan]) -> list[Wave]:
             if deps_met:
                 assigned[plan.id] = wave_num
                 waves.setdefault(wave_num, []).append(plan)
+
+    if len(assigned) != len(plans):
+        remaining = sorted(plan_ids - assigned.keys())
+        raise ValueError(f"Dependency cycle blocks plans: {', '.join(remaining)}")
 
     # Build Wave objects
     result = []
