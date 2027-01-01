@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -168,7 +169,31 @@ def check_put_call_parity(evidence: dict[str, Any]) -> CheckResult:
             message="Put-call parity not checked (may not apply to this model).",
         )
 
-    if parity_errors:
+    # The maximum error is a summary of measured absolute residuals. An
+    # empty violation list must not override a contradictory numeric summary.
+    def valid_magnitude(value: Any) -> bool:
+        return (
+            type(value) is int and value >= 0
+            or type(value) is float and math.isfinite(value) and value >= 0
+        )
+
+    invalid = []
+    if not isinstance(parity_errors, list):
+        invalid.append("put_call_parity_errors must be a list")
+    if not valid_magnitude(tolerance):
+        invalid.append("put_call_parity_tolerance must be a finite nonnegative number")
+    if max_error is not None and not valid_magnitude(max_error):
+        invalid.append("put_call_parity_max_error must be a finite nonnegative number")
+    if invalid:
+        return CheckResult(
+            check_id="put_call_parity",
+            name="Put-Call Parity",
+            status="FAIL",
+            severity=Severity.CRITICAL,
+            message="Invalid put-call parity evidence: " + "; ".join(invalid),
+        )
+
+    if parity_errors or (max_error is not None and max_error > tolerance):
         return CheckResult(
             check_id="put_call_parity",
             name="Put-Call Parity",

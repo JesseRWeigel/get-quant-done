@@ -1,0 +1,49 @@
+"""Exercise verification evidence through the actual MCP tool entry point."""
+import asyncio
+import json
+import os
+import sys
+import unittest
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+class ParityEvidence(unittest.TestCase):
+    def test_parity_summary_cannot_hide_out_of_tolerance_or_invalid_error(self):
+        async def probe():
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "gqd.mcp.verification_server"],
+                env={"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else None)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as client:
+                    await client.initialize()
+                    cases = (
+                        ({"put_call_parity_max_error": 0.02}, "FAIL"),
+                        ({"put_call_parity_max_error": -0.02}, "FAIL"),
+                        ({"put_call_parity_max_error": "0.02"}, "FAIL"),
+                        ({"put_call_parity_max_error": True}, "FAIL"),
+                        ({"put_call_parity_tolerance": -0.01}, "FAIL"),
+                        ({"put_call_parity_tolerance": False}, "FAIL"),
+                        ({"put_call_parity_errors": {}}, "FAIL"),
+                        ({"put_call_parity_max_error": 0.01}, "PASS"),
+                        ({"put_call_parity_max_error": 0.002}, "PASS"),
+                        ({"put_call_parity_max_error": 0.02, "put_call_parity_tolerance": 0.025}, "PASS"),
+                        ({"put_call_parity_max_error": 0, "put_call_parity_tolerance": 0}, "PASS"),
+                        ({"put_call_parity_errors": ["violation"]}, "FAIL"),
+                        ({"put_call_parity_errors": ["violation"], "put_call_parity_max_error": 0}, "FAIL"),
+                        ({}, "PASS"),
+                    )
+                    for fields, expected in cases:
+                        with self.subTest(fields=fields):
+                            evidence = {"put_call_parity_checked": True, **fields}
+                            single = await client.call_tool("gqd_verify_single", {
+                                "check_id": "put_call_parity", "evidence": evidence})
+                            single = json.loads(single.content[0].text)
+                            self.assertEqual(expected, single["status"])
+                            full = await client.call_tool("gqd_verify_full", {"evidence": evidence})
+                            full = json.loads(full.content[0].text)
+                            self.assertEqual(expected, full["results"]["put_call_parity"]["status"])
+                            if expected == "FAIL":
+                                self.assertEqual("FAIL", full["overall"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
