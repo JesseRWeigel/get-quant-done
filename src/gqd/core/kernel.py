@@ -335,7 +335,28 @@ def check_backtest_integrity(evidence: dict[str, Any]) -> CheckResult:
     survivorship_check = evidence.get("survivorship_bias_checked", False)
     data_snooping_check = evidence.get("data_snooping_checked", False)
 
-    if not evidence.get("backtest_conducted", False):
+    conducted = evidence.get("backtest_conducted", False)
+    invalid = [
+        key for key, value in (
+            ("backtest_conducted", conducted),
+            ("look_ahead_bias_checked", look_ahead_check),
+            ("survivorship_bias_checked", survivorship_check),
+            ("data_snooping_checked", data_snooping_check),
+        ) if type(value) is not bool
+    ]
+    if not isinstance(integrity_violations, list):
+        invalid.append("backtest_integrity_violations")
+    if invalid:
+        return CheckResult(
+            check_id="backtest_integrity",
+            name="Backtest Integrity",
+            status="FAIL",
+            severity=Severity.CRITICAL,
+            message=f"Invalid backtest integrity evidence: {', '.join(invalid)}.",
+            suggestions=["Use JSON booleans for check flags and a list for violations."],
+        )
+
+    if not conducted:
         return CheckResult(
             check_id="backtest_integrity",
             name="Backtest Integrity",

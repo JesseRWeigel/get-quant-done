@@ -47,3 +47,48 @@ class ParityEvidence(unittest.TestCase):
                             if expected == "FAIL":
                                 self.assertEqual("FAIL", full["overall"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
+
+class BacktestEvidence(unittest.TestCase):
+    def test_backtest_integrity_requires_boolean_check_flags_and_list_violations(self):
+        async def probe():
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "gqd.mcp.verification_server"],
+                env={"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else None)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as client:
+                    await client.initialize()
+                    checked = {
+                        "backtest_conducted": True,
+                        "look_ahead_bias_checked": True,
+                        "survivorship_bias_checked": True,
+                        "data_snooping_checked": True,
+                    }
+                    cases = [
+                        ({"backtest_conducted": "false"}, "FAIL"),
+                        ({"backtest_conducted": 0}, "FAIL"),
+                        ({"look_ahead_bias_checked": "false"}, "FAIL"),
+                        ({"survivorship_bias_checked": 1}, "FAIL"),
+                        ({"data_snooping_checked": {"checked": False}}, "FAIL"),
+                        ({"backtest_integrity_violations": {}}, "FAIL"),
+                        ({"backtest_integrity_violations": None}, "FAIL"),
+                        ({"backtest_integrity_violations": ""}, "FAIL"),
+                        ({"look_ahead_bias_checked": False}, "FAIL"),
+                        ({"backtest_integrity_violations": ["look-ahead"]}, "FAIL"),
+                        ({"backtest_integrity_violations": []}, "PASS"),
+                        ({}, "PASS"),
+                        ({"backtest_conducted": False}, "SKIP"),
+                    ]
+                    for fields, expected in cases:
+                        with self.subTest(fields=fields):
+                            evidence = {**checked, **fields}
+                            single = await client.call_tool("gqd_verify_single", {
+                                "check_id": "backtest_integrity", "evidence": evidence})
+                            single = json.loads(single.content[0].text)
+                            self.assertEqual(expected, single["status"])
+                            full = await client.call_tool("gqd_verify_full", {"evidence": evidence})
+                            full = json.loads(full.content[0].text)
+                            self.assertEqual(expected, full["results"]["backtest_integrity"]["status"])
+                            if expected == "FAIL":
+                                self.assertEqual("FAIL", full["overall"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
