@@ -118,7 +118,24 @@ def check_no_arbitrage(evidence: dict[str, Any]) -> CheckResult:
     arbitrage_violations = evidence.get("arbitrage_violations", [])
     model_type = evidence.get("pricing_model", "unknown")
 
-    if not evidence.get("no_arbitrage_checked", False):
+    checked = evidence.get("no_arbitrage_checked", False)
+    invalid = []
+    if type(checked) is not bool:
+        invalid.append("no_arbitrage_checked must be a boolean")
+    if not isinstance(arbitrage_violations, list):
+        invalid.append("arbitrage_violations must be a list")
+    if invalid:
+        return CheckResult(
+            check_id="no_arbitrage",
+            name="No-Arbitrage",
+            status="FAIL",
+            severity=Severity.CRITICAL,
+            message="Invalid no-arbitrage evidence: " + "; ".join(invalid),
+        )
+
+    # Explicit violations are failures even when the producer left the
+    # checked flag false or omitted it entirely.
+    if not checked and not arbitrage_violations:
         return CheckResult(
             check_id="no_arbitrage",
             name="No-Arbitrage",
