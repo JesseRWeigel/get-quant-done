@@ -92,3 +92,41 @@ class BacktestEvidence(unittest.TestCase):
                             if expected == "FAIL":
                                 self.assertEqual("FAIL", full["overall"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
+
+class NoArbitrageEvidence(unittest.TestCase):
+    def test_arbitrage_evidence_must_not_hide_violations_or_fake_checked_status(self):
+        async def probe():
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "gqd.mcp.verification_server"],
+                env={"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else None)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as client:
+                    await client.initialize()
+                    cases = [
+                        ({"no_arbitrage_checked": "false"}, "FAIL"),
+                        ({"no_arbitrage_checked": 1}, "FAIL"),
+                        ({"no_arbitrage_checked": None}, "FAIL"),
+                        ({"no_arbitrage_checked": True, "arbitrage_violations": {}}, "FAIL"),
+                        ({"no_arbitrage_checked": True, "arbitrage_violations": None}, "FAIL"),
+                        ({"no_arbitrage_checked": True, "arbitrage_violations": 1}, "FAIL"),
+                        ({"no_arbitrage_checked": False, "arbitrage_violations": ["bound violation"]}, "FAIL"),
+                        ({"arbitrage_violations": ["bound violation"]}, "FAIL"),
+                        ({"no_arbitrage_checked": True, "arbitrage_violations": ["bound violation"]}, "FAIL"),
+                        ({"no_arbitrage_checked": True, "arbitrage_violations": []}, "PASS"),
+                        ({"no_arbitrage_checked": True}, "PASS"),
+                        ({"no_arbitrage_checked": False}, "SKIP"),
+                        ({}, "SKIP"),
+                    ]
+                    for evidence, expected in cases:
+                        with self.subTest(evidence=evidence):
+                            single = await client.call_tool("gqd_verify_single", {
+                                "check_id": "no_arbitrage", "evidence": evidence})
+                            single = json.loads(single.content[0].text)
+                            self.assertEqual(expected, single.get("status"))
+                            full = await client.call_tool("gqd_verify_full", {"evidence": evidence})
+                            full = json.loads(full.content[0].text)
+                            self.assertEqual(expected, full["results"]["no_arbitrage"]["status"])
+                            if expected == "FAIL":
+                                self.assertEqual("FAIL", full["overall"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))
