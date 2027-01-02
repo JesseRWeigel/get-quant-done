@@ -130,3 +130,41 @@ class NoArbitrageEvidence(unittest.TestCase):
                             if expected == "FAIL":
                                 self.assertEqual("FAIL", full["overall"])
         asyncio.run(asyncio.wait_for(probe(), timeout=30))
+
+
+class OOSPerformanceEvidence(unittest.TestCase):
+    def test_oos_summary_requires_measured_degradation_and_cannot_hide_loss(self):
+        async def probe():
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "gqd.mcp.verification_server"],
+                env={"PYTHONPATH": os.environ["PYTHONPATH"]} if "PYTHONPATH" in os.environ else None)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as client:
+                    await client.initialize()
+                    cases = (
+                        ({"oos_tested": True}, "FAIL"),
+                        ({"oos_tested": True, "oos_degradation_pct": None}, "FAIL"),
+                        ({"oos_tested": True, "oos_degradation_pct": False}, "FAIL"),
+                        ({"oos_tested": True, "oos_degradation_pct": "12"}, "FAIL"),
+                        ({"oos_tested": "false", "oos_degradation_pct": 1}, "FAIL"),
+                        ({"oos_tested": False, "oos_degradation_pct": 75}, "FAIL"),
+                        ({"oos_degradation_pct": 75}, "FAIL"),
+                        ({"oos_tested": True, "oos_degradation_pct": 75}, "FAIL"),
+                        ({"oos_tested": True, "oos_degradation_pct": 50}, "PASS"),
+                        ({"oos_tested": True, "oos_degradation_pct": -12.5}, "PASS"),
+                        ({"oos_tested": True, "oos_degradation_pct": 0}, "PASS"),
+                        ({"oos_tested": False, "oos_degradation_pct": 5}, "WARN"),
+                        ({}, "WARN"),
+                    )
+                    for evidence, expected in cases:
+                        with self.subTest(evidence=evidence):
+                            single = await client.call_tool("gqd_verify_single", {
+                                "check_id": "oos_performance", "evidence": evidence})
+                            single = json.loads(single.content[0].text)
+                            self.assertEqual(expected, single.get("status"))
+                            full = await client.call_tool("gqd_verify_full", {"evidence": evidence})
+                            full = json.loads(full.content[0].text)
+                            self.assertEqual(expected, full["results"]["oos_performance"]["status"])
+                            if expected == "FAIL":
+                                self.assertEqual("PARTIAL", full["overall"])
+        asyncio.run(asyncio.wait_for(probe(), timeout=30))

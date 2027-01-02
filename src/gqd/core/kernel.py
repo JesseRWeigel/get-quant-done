@@ -424,7 +424,41 @@ def check_oos_performance(evidence: dict[str, Any]) -> CheckResult:
     oos_results = evidence.get("oos_results", {})
     is_results = evidence.get("in_sample_results", {})
 
-    if not evidence.get("oos_tested", False):
+    tested = evidence.get("oos_tested", False)
+    degradation = evidence.get("oos_degradation_pct", None)
+    invalid = []
+    if type(tested) is not bool:
+        invalid.append("oos_tested must be a boolean")
+    if degradation is not None and not (
+        type(degradation) is int
+        or type(degradation) is float and math.isfinite(degradation)
+    ):
+        invalid.append("oos_degradation_pct must be a finite number")
+    if tested is True and degradation is None:
+        invalid.append("oos_degradation_pct is required when oos_tested is true")
+    if invalid:
+        return CheckResult(
+            check_id="oos_performance",
+            name="Out-of-Sample Performance",
+            status="FAIL",
+            severity=Severity.MAJOR,
+            message="Invalid or incomplete OOS evidence: " + "; ".join(invalid),
+        )
+
+    # Severe measured deterioration is evidence of failure regardless of
+    # whether the producer remembered to set its testing-complete flag.
+    if degradation is not None and degradation > 50:
+        return CheckResult(
+            check_id="oos_performance",
+            name="Out-of-Sample Performance",
+            status="FAIL",
+            severity=Severity.MAJOR,
+            message=f"Severe OOS degradation: {degradation}% performance loss.",
+            evidence={"oos_results": oos_results, "is_results": is_results},
+            suggestions=["Likely overfitting. Simplify model or add regularization."],
+        )
+
+    if not tested:
         return CheckResult(
             check_id="oos_performance",
             name="Out-of-Sample Performance",
@@ -436,18 +470,6 @@ def check_oos_performance(evidence: dict[str, Any]) -> CheckResult:
                 "Use walk-forward analysis or expanding window.",
                 "Report both in-sample and out-of-sample metrics.",
             ],
-        )
-
-    degradation = evidence.get("oos_degradation_pct", None)
-    if degradation is not None and degradation > 50:
-        return CheckResult(
-            check_id="oos_performance",
-            name="Out-of-Sample Performance",
-            status="FAIL",
-            severity=Severity.MAJOR,
-            message=f"Severe OOS degradation: {degradation:.1f}% performance loss.",
-            evidence={"oos_results": oos_results, "is_results": is_results},
-            suggestions=["Likely overfitting. Simplify model or add regularization."],
         )
 
     return CheckResult(
